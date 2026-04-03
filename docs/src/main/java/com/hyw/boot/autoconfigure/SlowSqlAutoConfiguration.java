@@ -1,0 +1,163 @@
+package com.hyw.boot.autoconfigure;
+
+import com.hyw.boot.config.SlowSqlProperties;
+import com.hyw.boot.decorator.EnhancedMdcTaskDecorator;
+import com.hyw.boot.filter.SqlSensitiveFilter;
+import com.hyw.boot.handler.SlowSqlHandler;
+import com.hyw.boot.interceptor.UniversalSlowSqlInterceptor;
+import com.hyw.boot.interceptor.handler.MetricsRecorder;
+import com.hyw.boot.monitor.MdcMonitor;
+import com.hyw.boot.monitor.MdcMonitorScheduler;
+import com.hyw.boot.parser.JSqlParser;
+import com.hyw.boot.parser.SqlParser;
+import org.apache.ibatis.executor.Executor;
+import org.apache.ibatis.mapping.MappedStatement;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.autoconfigure.AutoConfigureAfter;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.ApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.task.TaskDecorator;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ThreadPoolExecutor;
+
+/**
+ * 慢SQL监控自动配置类
+ *
+ * @author hyw
+ * @version 2.0.0
+ */
+@Configuration
+@ConditionalOnClass({Executor.class, MappedStatement.class})
+@ConditionalOnProperty(prefix = "hyw.sql.monitor", name = "enabled", havingValue = "true", matchIfMissing = true)
+@EnableConfigurationProperties(SlowSqlProperties.class)
+@AutoConfigureAfter(name = {
+        "org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration",
+        "com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration",
+        "org.mybatis.spring.boot.autoconfigure.MybatisAutoConfiguration"
+})
+public class SlowSqlAutoConfiguration {
+
+    private static final Logger log = LoggerFactory.getLogger(SlowSqlAutoConfiguration.class);
+
+    @Bean
+    @ConditionalOnMissingBean
+    public SqlSensitiveFilter sqlSensitiveFilter(SlowSqlProperties properties) {
+        return new SqlSensitiveFilter(properties);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public SqlParser sqlParser() {
+        return new JSqlParser();
+    }
+
+    @Bean(name = "sqlMonitorMdcTaskDecorator")
+    @ConditionalOnMissingBean(name = "sqlMonitorMdcTaskDecorator")
+    public TaskDecorator sqlMonitorMdcTaskDecorator(SlowSqlProperties properties) {
+        return new EnhancedMdcTaskDecorator(properties);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public MdcMonitor mdcMonitor(SlowSqlProperties properties) {
+        return new MdcMonitor(properties);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    @ConditionalOnProperty(prefix = "hyw.sql.monitor.mdc", name = "enabled", havingValue = "true", matchIfMissing = true)
+    public MdcMonitorScheduler mdcMonitorScheduler(MdcMonitor mdcMonitor, SlowSqlProperties properties) {
+        return new MdcMonitorScheduler(mdcMonitor, properties);
+    }
+
+    @Bean(name = "sqlMonitorExecutor")
+    @ConditionalOnMissingBean(name = "sqlMonitorExecutor")
+    public ThreadPoolTaskExecutor sqlMonitorExecutor(
+            SlowSqlProperties properties,
+            @Qualifier("sqlMonitorMdcTaskDecorator") TaskDecorator mdcTaskDecorator) {
+
+        SlowSqlProperties.PoolConfig poolConfig = properties.getPool();
+
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(poolConfig.getCoreSize());
+        executor.setMaxPoolSize(poolConfig.getMaxSize());
+        executor.setQueueCapacity(poolConfig.getQueueCapacity());
+        executor.setKeepAliveSeconds(poolConfig.getKeepAliveSeconds());
+        executor.setThreadNamePrefix("sql-monitor-");
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(5);
+        executor.setTaskDecorator(mdcTaskDecorator);
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
+        executor.setAllowCoreThreadTimeOut(true);
+
+        log.debug("初始化SQL监控线程池 - core={}, max={}, queue={}, MDC keys={}",
+                poolConfig.getCoreSize(), poolConfig.getMaxSize(),
+                poolConfig.getQueueCapacity(), properties.getMdc().getMdcKeys());
+
+        return executor;
+    }
+
+    // ====================================================================
+    // Micrometer 条件配置：仅在 classpath 包含 micrometer-core 时加载
+    // ====================================================================
+
+    @Configuration
+    @ConditionalOnClass(name = "io.micrometer.core.instrument.MeterRegistry")
+    static class MicrometerMetricsConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(MetricsRecorder.class)
+        public MetricsRecorder micrometerMetricsRecorder(
+                SlowSqlProperties properties,
+                ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistryProvider) {
+            io.micrometer.core.instrument.MeterRegistry registry = meterRegistryProvider.getIfAvailable();
+            if (registry == null) {
+                return MetricsRecorder.NOOP;
+            }
+            return new com.hyw.boot.interceptor.handler.MicrometerMetricsRecorder(properties, registry);
+        }
+    }
+
+    // ====================================================================
+    // 核心拦截器
+    // ====================================================================
+
+    @Bean
+    @ConditionalOnMissingBean
+    public UniversalSlowSqlInterceptor slowSqlInterceptor(
+            SlowSqlProperties properties,
+            SqlSensitiveFilter sensitiveFilter,
+            SqlParser sqlParser,
+            ObjectProvider<MetricsRecorder> metricsRecorder,
+            ApplicationContext applicationContext,
+            @Qualifier("sqlMonitorExecutor") ThreadPoolTaskExecutor asyncExecutor,
+            ObjectProvider<MdcMonitor> mdcMonitor,
+            ObjectProvider<SlowSqlHandler> slowSqlHandlers) {
+
+        // Java 8: 手动收集 orderedStream 到 List
+        List<SlowSqlHandler> handlers = new ArrayList<>();
+        slowSqlHandlers.orderedStream().forEach(handlers::add);
+
+        return new UniversalSlowSqlInterceptor(
+                properties,
+                sensitiveFilter,
+                sqlParser,
+                metricsRecorder.getIfAvailable(),
+                applicationContext,
+                asyncExecutor,
+                mdcMonitor.getIfAvailable(),
+                handlers
+        );
+    }
+}
